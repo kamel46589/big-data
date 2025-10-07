@@ -1,87 +1,162 @@
-from pyspark.ml import PipelineModel
 import re
 import nltk
-# from nltk.corpus import stopwords
-# from nltk.tokenize import word_tokenize
+import pickle
+import os
+import sys
 from kafka import KafkaConsumer
 from json import loads
 from pymongo import MongoClient
-from pyspark.sql import SparkSession
-from pyspark.sql.functions import col
 
-# Establish connection to MongoDB
-client = MongoClient('localhost', 27017)
-db = client['bigdata_project'] 
-collection = db['tweets'] 
+# ============================================================
+# MongoDB Setup
+# ============================================================
+try:
+    client = MongoClient('localhost', 27017)
+    db = client['bigdata_project']
+    collection = db['tweets']
+    print("✅ Connected to MongoDB successfully.")
+except Exception as e:
+    print(f"❌ MongoDB connection error: {e}")
+    sys.exit(1)
 
-# Download stopwords
+# ============================================================
+# NLTK Setup
+# ============================================================
 nltk.download('stopwords', quiet=True)
 nltk.download('punkt', quiet=True)
 
-# Assuming you have a SparkSession already created
-spark = SparkSession.builder \
-    .appName("classify tweets") \
-    .getOrCreate()
 
-# Load the model
-pipeline = PipelineModel.load("logistic_regression_model.pkl")
+# ============================================================
+# Model Detection Logic
+# ============================================================
+def find_model_file(possible_paths):
+    """
+    Check multiple locations for the model file.
+    Returns the first valid file path found.
+    """
+    for path in possible_paths:
+        if os.path.isdir(path):
+            print(f"⚠️ Found a directory instead of a file at: {path}")
+            continue
+        if os.path.exists(path):
+            print(f"✅ Found model at: {path}")
+            return path
+    return None
 
+
+# All possible model paths (check these in order)
+possible_model_paths = [
+    r"C:\models\logistic_regression_model.pkl",
+    r"C:\Users\ouesl\Desktop\projet\Real-Time-Twitter-Sentiment-Analysis\Kafka-PySpark\logistic_regression_model.pkl",
+    r"C:\Users\ouesl\Desktop\projet\Real-Time-Twitter-Sentiment-Analysis\Django-Dashboard\logistic_regression_model.pkl",
+    r"C:\Users\ouesl\Desktop\projet\Real-Time-Twitter-Sentiment-Analysis\ML PySpark Model\logistic_regression_model.pkl",
+]
+
+model_path = find_model_file(possible_model_paths)
+
+if not model_path:
+    print("❌ No valid .pkl model file found in known directories.")
+    print("👉 Please re-train your model or move it to C:\\models.")
+    sys.exit(1)
+
+# ============================================================
+# Model Loading
+# ============================================================
+try:
+    with open(model_path, "rb") as f:
+        pipeline = pickle.load(f)
+    print(f"✅ Model loaded successfully from: {model_path}")
+except PermissionError:
+    print(f"❌ Permission denied when reading {model_path}")
+    print("👉 Try running this script as administrator or move the model to C:\\models")
+    sys.exit(1)
+except Exception as e:
+    print(f"❌ Failed to load Pickle model: {e}")
+    sys.exit(1)
+
+
+# ============================================================
+# Text Cleaning
+# ============================================================
 def clean_text(text):
-    if text is not None:
-        # Remove links starting with https://, http://, www., or containing .com
-        text = re.sub(r'https?://\S+|www\.\S+|\.com\S+|youtu\.be/\S+', '', text)
-        
-        # Remove words starting with # or @
-        text = re.sub(r'(@|#)\w+', '', text)
-        
-        # Convert to lowercase
-        text = text.lower()
-        
-        # Remove non-alphanumeric characters
-        text = re.sub(r'[^a-zA-Z\s]', '', text)
-        
-        # Remove extra whitespaces
-        text = re.sub(r'\s+', ' ', text).strip()
-        return text
-    else:
-        return ''
-    
-class_index_mapping = { 0: "Negative", 1: "Positive", 2: "Neutral", 3: "Irrelevant" }
+    """Clean and normalize tweet text."""
+    if not text:
+        return ""
+    text = re.sub(r'https?://\S+|www\.\S+|\.com\S+|youtu\.be/\S+', '', text)
+    text = re.sub(r'(@|#)\w+', '', text)
+    text = text.lower()
+    text = re.sub(r'[^a-z\s]', '', text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text
 
+
+# ============================================================
+# Sentiment Labels
+# ============================================================
+class_index_mapping = {
+    0: "Negative",
+    1: "Positive",
+    2: "Neutral",
+    3: "Irrelevant"
+}
+
+# ============================================================
 # Kafka Consumer
-consumer = KafkaConsumer(
-    'numtest',
-    bootstrap_servers=['localhost:9092'],
-    auto_offset_reset='earliest',
-    enable_auto_commit=True,
-    group_id='my-group',
-    value_deserializer=lambda x: loads(x.decode('utf-8')))
+# ============================================================
+try:
+    consumer = KafkaConsumer(
+        'numtest',
+        bootstrap_servers=['localhost:9092'],
+        auto_offset_reset='earliest',
+        enable_auto_commit=True,
+        group_id='my-group',
+        value_deserializer=lambda x: loads(x.decode('utf-8'))
+    )
+    print("✅ Connected to Kafka successfully. Listening to topic 'numtest'...")
+except Exception as e:
+    print(f"❌ Kafka connection error: {e}")
+    sys.exit(1)
 
-for message in consumer:
-    tweet = message.value[-1]  # get the Text from the list
-    preprocessed_tweet = clean_text(tweet)
-    # print("-> tweet : ", tweet)
-    # print("-> preprocessed_tweet : ", preprocessed_tweet)
-    # Create a DataFrame from the string
-    data = [(preprocessed_tweet,),]  
-    data = spark.createDataFrame(data, ["Text"])
-    # Apply the pipeline to the new text
-    processed_validation = pipeline.transform(data)
-    prediction = processed_validation.collect()[0][6]
+# ============================================================
+# Main Consumer Loop
+# ============================================================
+print("🚀 Listening for tweets... (Press Ctrl + C to stop)\n")
 
-    print("-> Tweet:", tweet)
-    print("-> preprocessed_tweet : ", preprocessed_tweet)
-    print("-> Predicted Sentiment:", prediction)
-    print("-> Predicted Sentiment classname:", class_index_mapping[int(prediction)])
-    
+try:
+    for message in consumer:
+        try:
+            # Extract tweet text
+            tweet_data = message.value
+            tweet = tweet_data[-1] if isinstance(tweet_data, list) and len(tweet_data) > 0 else str(tweet_data)
+            clean_tweet = clean_text(tweet)
 
-    # Prepare document to insert into MongoDB
-    tweet_doc = {
-        "tweet": tweet,
-        "prediction": class_index_mapping[int(prediction)]
-    }
+            if not clean_tweet:
+                continue
 
-    # Insert document into MongoDB collection
-    collection.insert_one(tweet_doc)
+            # Predict sentiment
+            prediction = pipeline.predict([clean_tweet])[0]
+            sentiment_label = class_index_mapping.get(int(prediction), "Unknown")
 
-    print("/"*50)
+            # Display info
+            print("🗨️  Original Tweet:", tweet)
+            print("🧹 Cleaned Tweet:", clean_tweet)
+            print("🎯 Prediction:", prediction)
+            print("💬 Sentiment:", sentiment_label)
+            print("-" * 60)
+
+            # Save to MongoDB
+            collection.insert_one({
+                "tweet": tweet,
+                "cleaned_tweet": clean_tweet,
+                "predicted_label": sentiment_label
+            })
+
+        except Exception as e:
+            print(f"⚠️ Error processing message: {e}")
+            continue
+
+except KeyboardInterrupt:
+    print("\n🛑 Stopped by user. Exiting gracefully...")
+    consumer.close()
+    client.close()
+    sys.exit(0)
